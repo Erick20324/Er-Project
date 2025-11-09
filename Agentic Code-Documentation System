@@ -1,0 +1,257 @@
+# Codebase Genius – an Agentic Code-Documentation System
+
+# Project Layout
+
+agentic_codebase_genius/
+│
+├── BE/                         # Backend (Jac code)
+│   ├── main.jac                # Entry point
+│   ├── supervisor.jac          # Code Genius
+│   ├── repo_mapper.jac         # Repo Mapper
+│   ├── code_analyzer.jac       # Code Analyzer
+│   ├── doc_genie.jac           # Doc Generator
+│   └── utils.py                # Helper Python scripts
+│
+├── FE/                         # (Optional) Streamlit Frontend
+│   └── app.py
+│
+├── outputs/
+│   └── <repo_name>/docs.md
+│
+├── requirements.txt
+└── README.md
+
+# README.md
+# Codebase Genius
+
+
+An agentic documentation generator implemented with Jac and Python helpers. Given a public GitHub URL it clones the repository, builds a file-tree, constructs a Code Context Graph (CCG), and emits a markdown documentation file with diagrams.
+
+
+## Requirements
+- Python 3.10+ (recommended)
+- Jac (jaseci / jaclang). See https://www.jac-lang.org for installation
+- Tree-sitter python bindings (optional but recommended for deep parsing)
+- Graphviz (for diagrams)
+
+
+## Setup
+1. Create virtual environment and activate:
+
+
+```bash
+python3 -m venv venv
+source venv/bin/activate # Windows: venv\Scripts\activate
+
+## BE/py_helpers.py
+# simple summarisation: first 300 chars or first paragraph
+paragraphs = [p.strip() for p in text.split('\n\n') if p.strip()]
+if paragraphs:
+summary = paragraphs[0][:800]
+else:
+summary = text[:800]
+return {'file': name, 'summary': summary, 'full': text}
+return None
+
+
+
+
+def find_entry_points(path):
+# look for common entry filenames
+candidates = ['main.py', 'app.py', 'run.py', 'manage.py']
+found = []
+for root, dirs, files in os.walk(path):
+for c in candidates:
+if c in files:
+found.append(os.path.join(root, c))
+return found
+
+
+
+
+def minimal_parse_python_files(path, max_files=200):
+"""Very small parser that extracts function and class names using naive regex.
+For stronger parsing install tree-sitter and build grammars.
+Returns a dict: { 'files': {relpath: { 'functions':[...], 'classes':[...], 'calls':[...] } } }
+"""
+import re
+result = {'files': {}}
+count = 0
+for root, dirs, files in os.walk(path):
+for f in files:
+if not f.endswith('.py'):
+continue
+full = os.path.join(root, f)
+rel = os.path.relpath(full, path)
+with open(full, 'r', encoding='utf-8', errors='ignore') as fh:
+src = fh.read()
+funcs = re.findall(r'^def\s+(\w+)\s*\(', src, flags=re.M)
+classes = re.findall(r'^class\s+(\w+)\s*\(?', src, flags=re.M)
+# naive calls: look for word(...)
+calls = re.findall(r'(\w+)\s*\(', src)
+result['files'][rel] = {'functions': list(set(funcs)), 'classes': list(set(classes)), 'raw_calls': list(set(calls))}
+count += 1
+if count >= max_files:
+break
+if count >= max_files:
+break
+return result
+
+
+
+
+def write_markdown(output_path, repo_name, doc_text):
+out_dir = os.path.join(output_path, repo_name)
+os.makedirs(out_dir, exist_ok=True)
+p = os.path.join(out_dir, 'docs.md')
+with open(p, 'w', encoding='utf-8') as fh:
+fh.write(doc_text)
+return p
+
+# BE/main.jac
+# main.jac - registers walkers and exposes HTTP API endpoints
+
+
+include "supervisor.jac"
+include "repo_mapper.jac"
+include "code_analyzer.jac"
+include "doc_genie.jac"
+
+
+# A top-level walker to start the pipeline from an HTTP POST
+walker start_from_url(url:str, output_dir:str = "./outputs")
+{
+# create supervisor node
+$sup = node["supervisor"].spawn(name:url)
+$sup.set_attr("repo_url", url)
+$sup.set_attr("output_dir", output_dir)
+
+
+$sup.run("orchestrate")
+
+
+ret = $sup.get_attr("result")
+emit(ret)
+}
+
+
+# expose a simple health-check walker
+walker health()
+{
+emit({"status":"ok"})
+}
+
+# BE/supervisor.jac
+# supervisor.jac
+# read inputs from node attributes
+url = self.get_attr("repo_url")
+outdir = self.get_attr("output_dir")
+
+
+# 1. validate
+try:
+emit("Supervisor: cloning repo: " + url)
+repo_path = py_module.clone_repo(url)
+catch e:
+self.set_attr("result", {"error": "clone_failed", "message": str(e)})
+return
+
+
+# 2. mapping
+mapping = py_module.build_file_tree(repo_path)
+readme = py_module.read_readme(repo_path)
+entry_points = py_module.find_entry_points(repo_path)
+
+
+# create a repo node to hold state
+$r = node["repo"].spawn(name:url)
+$r.set_attr("path", repo_path)
+$r.set_attr("mapping", mapping)
+$r.set_attr("readme", readme)
+$r.set_attr("entry_points", entry_points)
+
+
+# 3. Decide high-impact files
+high_impact = []
+if entry_points:
+high_impact = entry_points
+else:
+# fallback: top-level python files
+high_impact = []
+for m in mapping:
+if m.path == ".":
+for f in m.files:
+if f.endswith('.py'):
+high_impact.append(repo_path + '/' + f)
+
+
+# 4. call code analyzer for prioritized files
+ccg_partial = {}
+for fpath in high_impact:
+try:
+emit("Supervisor: analyzing " + fpath)
+analysis = node["analyzer"].spawn(name:fpath)
+analysis.set_attr("repo_path", repo_path)
+analysis.set_attr("target_file", fpath)
+analysis.run("analyze_file")
+res = analysis.get_attr("analysis")
+ccg_partial[fpath] = res
+catch e:
+emit("analysis failed: " + str(e))
+
+
+# 5. backfill additional analysis (simple example: analyze all python files minimally)
+analysis_all = node["analyzer"].spawn(name:"bulk")
+analysis_all.set_attr("repo_path", repo_path)
+analysis_all.run("analyze_all")
+full_ccg = analysis_all.get_attr("analysis")
+
+
+# merge partials
+final_ccg = {"partial": ccg_partial, "full": full_ccg}
+
+
+# 6. generate docs
+genie = node["docgen"].spawn(name:url)
+genie.set_attr("repo_name", url.split('/')[-1])
+genie.set_attr("repo_path", repo_path)
+genie.set_attr("readme", readme)
+genie.set_attr("ccg", final_ccg)
+genie.set_attr("output_dir", outdir)
+genie.run("generate")
+
+
+outpath = genie.get_attr("output_path")
+self.set_attr("result", {"status":"done", "output": outpath})
+
+# BE/repo_mapper.jac
+# code_analyzer.jac
+
+
+ability CodeAnalyzer:
+action analyze_file() -> none:
+repo = self.get_attr("repo_path")
+target = self.get_attr("target_file")
+# call Python minimal parser for the target file (or files around it)
+parsed = py_module.minimal_parse_python_files(repo, max_files=50)
+self.set_attr("analysis", parsed)
+action analyze_all() -> none:
+repo = self.get_attr("repo_path")
+parsed = py_module.minimal_parse_python_files(repo, max_files=1000)
+# Build a minimal CCG (call-graph approximated using raw_calls)
+ccg = build_ccg_from_parsed(parsed)
+self.set_attr("analysis", ccg)
+
+
+# helper walker to build a simple graph representation
+walker build_ccg_from_parsed(parsed:dict) -> dict:
+# parsed['files'] -> for each file: functions, classes, raw_calls
+nodes = {}
+edges = []
+for f, meta in parsed['files']:
+# create node for file
+# (Jac syntax simplified here; in real Jac you'd create nodes and edges)
+nodes[f] = meta
+for fn in meta['functions']:
+nodes[f + ":" + fn] = {"type":"function"
+
